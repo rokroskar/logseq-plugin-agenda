@@ -25,6 +25,8 @@ import initializeTodoist from '@/register/todoist'
 import { getInitialSettings, initializeSettings } from '@/util/baseInfo'
 import { listenEsc, log, managePluginTheme, setPluginTheme, toggleAppTransparent } from '@/util/util'
 
+import { migrateDbLegacyAgendaDrawers } from './Agenda3/helpers/block'
+import { isDbGraph, resetDbGraphCache } from './Agenda3/helpers/dbGraph'
 import { getLogseqApiConfig } from './Agenda3/helpers/logseq'
 import { track } from './Agenda3/helpers/umami'
 import Agenda3App from './apps/Agenda3App'
@@ -65,7 +67,7 @@ if (import.meta.env.VITE_MODE === 'web') {
   // renderSidebar()
 } else {
   log('=== logseq-plugin-agenda loaded ===')
-  logseq.ready(() => {
+  logseq.ready(async () => {
     initializeSettings()
     logseq.App.getUserConfigs().then((configs) => {
       window.logseqAppUserConfigs = configs
@@ -78,6 +80,9 @@ if (import.meta.env.VITE_MODE === 'web') {
     Notification.requestPermission()
 
     const { weekStartDay, todoist } = getInitialSettings()
+    // Agenda3 supports DB graphs, the legacy features (Agenda2, sidebar, pomodoro, todoist...) rely on markdown content
+    const dbGraph = await isDbGraph()
+    logseq.App.onCurrentGraphChanged(() => resetDbGraphCache())
 
     const showAgenda3 = () => {
       track('Show Agenda', { version: __APP_VERSION__ })
@@ -92,6 +97,8 @@ if (import.meta.env.VITE_MODE === 'web') {
     // ===== logseq plugin model start =====
     logseq.provideModel({
       show() {
+        if (dbGraph)
+          return logseq.UI.showMsg('Agenda2 (legacy) does not support DB graphs, please use Agenda3', 'warning')
         track('Show Agenda2', { version: __APP_VERSION__ })
         renderApp(false)
         managePluginTheme()
@@ -114,10 +121,12 @@ if (import.meta.env.VITE_MODE === 'web') {
     })
     // ===== logseq plugin model end =====
     // ========== show or hide app start =========
-    logseq.App.registerUIItem('toolbar', {
-      key: 'Agenda2-Legacy',
-      template: '<a data-on-click="show" class="button"><i class="ti ti-comet"></i></a>',
-    })
+    if (!dbGraph) {
+      logseq.App.registerUIItem('toolbar', {
+        key: 'Agenda2-Legacy',
+        template: '<a data-on-click="show" class="button"><i class="ti ti-comet"></i></a>',
+      })
+    }
     logseq.App.registerUIItem('toolbar', {
       key: 'Agenda3',
       template: '<a data-on-click="showAgenda3" class="button"><i class="ti ti-comet"></i></a>',
@@ -142,17 +151,34 @@ if (import.meta.env.VITE_MODE === 'web') {
     )
     // ========== show or hide app end =========
 
-    // ========== today task list start =========
-    logseq.Editor.registerSlashCommand("Agenda: Insert Today's Task", (e) => {
-      renderModalApp({
-        type: 'insertTodaySchedule',
-        data: {
-          uuid: e.uuid,
+    if (dbGraph) {
+      logseq.App.registerCommandPalette(
+        { key: 'Agenda:migrate-legacy-drawers', label: 'Agenda: Migrate legacy :AGENDA: drawers to properties' },
+        async () => {
+          try {
+            const count = await migrateDbLegacyAgendaDrawers()
+            logseq.UI.showMsg(`Agenda: migrated ${count} task(s)`, 'success')
+          } catch (error) {
+            console.error('migrate legacy agenda drawers failed', error)
+            logseq.UI.showMsg('Agenda: migration failed, see console', 'error')
+          }
         },
+      )
+    }
+
+    // ========== today task list start =========
+    if (!dbGraph) {
+      logseq.Editor.registerSlashCommand("Agenda: Insert Today's Task", (e) => {
+        renderModalApp({
+          type: 'insertTodaySchedule',
+          data: {
+            uuid: e.uuid,
+          },
+        })
+        logseq.showMainUI()
+        return Promise.resolve()
       })
-      logseq.showMainUI()
-      return Promise.resolve()
-    })
+    }
     // ========== today task list end =========
 
     // ========== dayjs start =========
@@ -165,6 +191,8 @@ if (import.meta.env.VITE_MODE === 'web') {
       setPluginTheme(mode)
     })
     // ========== manage theme end ==============
+
+    if (dbGraph) return
 
     // ========== todoist =========
     initializeTodoist(todoist)

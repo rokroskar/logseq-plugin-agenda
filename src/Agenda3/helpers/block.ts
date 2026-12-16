@@ -17,6 +17,19 @@ import type { AgendaObjective, AgendaEntityObjective } from '@/types/objective'
 import type { AgendaTaskWithStartOrDeadline, CreateAgendaTask } from '@/types/task'
 import { updateBlock } from '@/util/logseq'
 
+import {
+  createDbTaskBlock,
+  getDbAgendaBlock,
+  getDbLegacyDrawerBlocks,
+  getDbTodayJournalPage,
+  isDbGraph,
+  isDbStatusChanged,
+  setDbAgendaProperty,
+  setDbDatetime,
+  setDbTaskStatus,
+  toDbDatetime,
+  updateDbBlockTitle,
+} from './dbGraph'
 import { secondsToHHmmss } from './fullCalendar'
 import type { BlockFromQuery } from './task'
 
@@ -52,6 +65,13 @@ export const updateBlockDateInfo = async ({
   const originalBlock = await logseq.Editor.getBlock(uuid)
   if (!originalBlock) return Promise.reject(new Error('Block not found'))
 
+  if (await isDbGraph()) {
+    await setDbDatetime(uuid, 'scheduled', toDbDatetime(start, allDay))
+    await setDbAgendaProperty(uuid, 'estimated', estimatedTime ? genDurationString(estimatedTime) : undefined)
+    await setDbAgendaProperty(uuid, 'end', end?.format(DATE_FORMATTER))
+    return logseq.Editor.getBlock(uuid)
+  }
+
   const scheduledText = `SCHEDULED: <${start.format(allDay ? SCHEDULED_DATE_FORMATTER : SCHEDULED_DATETIME_FORMATTER)}>`
   // update SCHEDULED
   const newContent = originalBlock.scheduled
@@ -78,6 +98,11 @@ export const updateBlockDateInfo = async ({
 export const deleteBlockDateInfo = async (uuid: string) => {
   const originalBlock = await logseq.Editor.getBlock(uuid)
   if (!originalBlock) return Promise.reject(new Error('Block not found'))
+
+  if (await isDbGraph()) {
+    await setDbDatetime(uuid, 'scheduled', undefined)
+    return logseq.Editor.getBlock(uuid)
+  }
 
   const newContent = originalBlock.scheduled
     ? originalBlock.content
@@ -187,6 +212,17 @@ export const deleteBlogTimeLog = async (uuid: string, index: number) => {
 export const createTaskBlock = async (taskInfo: CreateAgendaTask) => {
   const { title, allDay, start, deadline, end, estimatedTime, projectId, bindObjectiveId } = taskInfo
 
+  if (await isDbGraph()) {
+    const targetPageId = projectId ? projectId : (await getDbTodayJournalPage()).uuid
+    const { uuid } = await createDbTaskBlock(targetPageId, title)
+    if (start) await setDbDatetime(uuid, 'scheduled', toDbDatetime(start, Boolean(allDay)))
+    if (deadline) await setDbDatetime(uuid, 'deadline', toDbDatetime(deadline.value, deadline.allDay))
+    if (estimatedTime) await setDbAgendaProperty(uuid, 'estimated', genDurationString(estimatedTime))
+    if (end) await setDbAgendaProperty(uuid, 'end', end.format(DATE_FORMATTER))
+    if (bindObjectiveId) await setDbAgendaProperty(uuid, 'bindObjectiveId', bindObjectiveId)
+    return logseq.Editor.getBlock(uuid)
+  }
+
   const AGENDA_DRAWER = genAgendaDrawerText({
     estimated: estimatedTime,
     end,
@@ -236,23 +272,35 @@ export const updateTaskBlock = async (taskInfo: AgendaTaskWithStartOrDeadline & 
   const originalBlock = await logseq.Editor.getBlock(id)
   if (!originalBlock) return Promise.reject(new Error('Block not found'))
 
-  const content1 = updateBlockTaskTitle(originalBlock.content, title, status)
-  const content2 = updateBlockScheduled(content1, { start, allDay })
-  const content3 = updateBlockDeadline(content2, deadline)
-  const content4 = updateBlockAgendaDrawer(content3, {
-    estimated: estimatedTime,
-    end,
-    bindObjectiveId,
-  })
-  const content5 = updateBlockTimeLogText(content4, timeLogs)
-  await updateBlock(id, content5)
+  if (await isDbGraph()) {
+    // time logs come from the status history in DB graphs, so they are not written back
+    await updateDbBlockTitle(id, replaceDbTaskTitle(getRawDbTitle(originalBlock), title))
+    if (isDbStatusChanged(taskInfo.rawBlock?.db?.status, status)) await setDbTaskStatus(id, status)
+    await setDbDatetime(id, 'scheduled', start ? toDbDatetime(start, allDay) : undefined)
+    await setDbDatetime(id, 'deadline', deadline?.value ? toDbDatetime(deadline.value, deadline.allDay) : undefined)
+    await setDbAgendaProperty(id, 'estimated', estimatedTime ? genDurationString(estimatedTime) : undefined)
+    await setDbAgendaProperty(id, 'end', end?.format(DATE_FORMATTER))
+    await setDbAgendaProperty(id, 'bindObjectiveId', bindObjectiveId)
+    if (taskInfo.objective) await setDbAgendaProperty(id, 'objective', genObjectiveText(taskInfo.objective))
+  } else {
+    const content1 = updateBlockTaskTitle(originalBlock.content, title, status)
+    const content2 = updateBlockScheduled(content1, { start, allDay })
+    const content3 = updateBlockDeadline(content2, deadline)
+    const content4 = updateBlockAgendaDrawer(content3, {
+      estimated: estimatedTime,
+      end,
+      bindObjectiveId,
+    })
+    const content5 = updateBlockTimeLogText(content4, timeLogs)
+    await updateBlock(id, content5)
+  }
 
   const page = await logseq.Editor.getPage(originalBlock.page.id)
   if (!page) return Promise.reject(new Error('Page not found'))
   if (page.uuid !== projectId) {
     // move task to new page's bottom
     const targetPageId = projectId ? projectId : (await createTodayJournalPage()).uuid
-    const blocks = await logseq.Editor.getPageBlocksTree(targetPageId)
+    const blocks = (await logseq.Editor.getPageBlocksTree(targetPageId)) ?? []
     const targetBlockId = blocks.length > 0 ? blocks[blocks.length - 1].uuid : targetPageId
     await logseq.Editor.moveBlock(id, targetBlockId, {
       children: false,
@@ -266,6 +314,10 @@ export const updateTaskBlock = async (taskInfo: AgendaTaskWithStartOrDeadline & 
  * toggle task status
  */
 export const updateBlockTaskStatus = async (taskInfo: AgendaEntity, status: AgendaEntity['status']) => {
+  if (taskInfo.rawBlock.db) {
+    if (isDbStatusChanged(taskInfo.rawBlock.db.status, status)) await setDbTaskStatus(taskInfo.rawBlock.uuid, status)
+    return logseq.Editor.getBlock(taskInfo.rawBlock.uuid)
+  }
   const todoTag = status === 'done' ? 'DONE' : getTodoTag()
   const rawTodoTag = taskInfo.rawBlock.marker
   if (!rawTodoTag) {
@@ -361,22 +413,25 @@ export function parseAgendaDrawer(blockContent: string): AgendaDrawer | null {
     ? properties.reduce((acc, cur) => {
         if (cur[0] === 'estimated') return { ...acc, estimated: parseDurationString(cur[1]) }
         if (cur[0] === 'end') return { ...acc, end: dayjs(cur[1], DATE_FORMATTER) }
-        if (cur[0] === 'objective') {
-          // week-2023-46
-          const [type, year, number] = cur[1].split('-')
-          return {
-            ...acc,
-            objective: {
-              type: type as AgendaEntityObjective['type'],
-              year: Number(year),
-              number: Number(number),
-            },
-          }
-        }
+        if (cur[0] === 'objective') return { ...acc, objective: parseObjectiveText(cur[1]) }
         if (cur[0] === 'bindObjectiveId') return { ...acc, bindObjectiveId: cur[1] }
         return { ...acc, [cur[0]]: cur[1] }
       }, {} as AgendaDrawer)
     : null
+}
+/**
+ * week-2023-46 -> { type: 'week', year: 2023, number: 46 }
+ */
+export function parseObjectiveText(text: string): AgendaEntityObjective {
+  const [type, year, number] = text.split('-')
+  return {
+    type: type as AgendaEntityObjective['type'],
+    year: Number(year),
+    number: Number(number),
+  }
+}
+export function genObjectiveText(objective: AgendaEntityObjective) {
+  return `${objective.type}-${objective.year}-${objective.number}`
 }
 /**
  * generate agenda drawer text
@@ -395,7 +450,7 @@ export function genAgendaDrawerText(drawer: AgendaDrawer): string {
       } else if (key === 'end') {
         valueText = originalVal.format(DATE_FORMATTER)
       } else if (key === 'objective') {
-        valueText = `${originalVal.type}-${originalVal.year}-${originalVal.number}`
+        valueText = genObjectiveText(originalVal)
       } else if (key === 'bindObjectiveId') {
         valueText = originalVal
       }
@@ -497,6 +552,7 @@ export function updateBlockTimeLogText(blockContent: string, timeLogs: { start: 
 }
 
 export async function createTodayJournalPage() {
+  if (await isDbGraph()) return getDbTodayJournalPage()
   const { preferredDateFormat } = await logseq.App.getUserConfigs()
   const journalName = format(dayjs().valueOf(), preferredDateFormat)
   const journalPage = await logseq.Editor.createPage(journalName, {}, { journal: true })
@@ -509,6 +565,7 @@ export async function createTodayJournalPage() {
  */
 export const transformBlockToBlockFromQuery = async (block: BlockEntity | null): Promise<BlockFromQuery | null> => {
   if (!block) return null
+  if (await isDbGraph()) return getDbAgendaBlock(block.uuid)
   const page = await logseq.Editor.getPage(block?.page?.id ?? block?.page)
   if (!page) return null
 
@@ -529,6 +586,11 @@ export const transformBlockToBlockFromQuery = async (block: BlockEntity | null):
  */
 export const createObjectiveBlock = async (objective: CreateObjectiveForm) => {
   const { title, objective: objectiveInfo } = objective
+  if (await isDbGraph()) {
+    const { uuid } = await createDbTaskBlock((await getDbTodayJournalPage()).uuid, title)
+    await setDbAgendaProperty(uuid, 'objective', genObjectiveText(objectiveInfo))
+    return logseq.Editor.getBlock(uuid)
+  }
   const AGENDA_DRAWER = genAgendaDrawerText({
     objective: objectiveInfo,
   })
@@ -548,10 +610,51 @@ export const updateObjectiveBlock = async (objective: AgendaObjective) => {
   const originalBlock = await logseq.Editor.getBlock(id)
   if (!originalBlock) return Promise.reject(new Error('Block not found'))
 
+  if (await isDbGraph()) {
+    await updateDbBlockTitle(id, replaceDbTaskTitle(getRawDbTitle(originalBlock), title))
+    if (isDbStatusChanged(objective.rawBlock?.db?.status, status)) await setDbTaskStatus(id, status)
+    await setDbAgendaProperty(id, 'objective', genObjectiveText(objectiveInfo))
+    return logseq.Editor.getBlock(id)
+  }
+
   const content1 = updateBlockTaskTitle(originalBlock.content, title, status)
   const content2 = updateBlockAgendaDrawer(content1, { objective: objectiveInfo })
   await updateBlock(id, content2)
   return logseq.Editor.getBlock(id)
+}
+
+/** DB block title with references as `[[uuid]]` */
+const getRawDbTitle = (block: BlockEntity) => (block as { title?: string }).title ?? block.content ?? ''
+
+/**
+ * replace the first line of a DB task title, dropping the legacy `:AGENDA:` drawer
+ * (its values are written as properties) and keeping any other lines
+ */
+export function replaceDbTaskTitle(rawTitle: string, title: string) {
+  const [, ...restLines] = rawTitle.replace(AGENDA_DRAWER_REGEX, '').split('\n')
+  return [title, ...restLines].join('\n').trimEnd()
+}
+
+/**
+ * Graphs migrated from files keep the `:AGENDA:` drawer as text in the task title.
+ * Move its values into agenda properties (existing properties win) and remove the drawer text.
+ */
+export const migrateDbLegacyAgendaDrawers = async () => {
+  const blocks = await getDbLegacyDrawerBlocks()
+  for (const { uuid, title, info } of blocks) {
+    const drawer = parseAgendaDrawer(title)
+    if (!drawer) continue
+    if (drawer.estimated && !info?.estimated)
+      await setDbAgendaProperty(uuid, 'estimated', genDurationString(drawer.estimated))
+    if (drawer.end && !info?.end) await setDbAgendaProperty(uuid, 'end', drawer.end.format(DATE_FORMATTER))
+    if (drawer.objective && !info?.objective)
+      await setDbAgendaProperty(uuid, 'objective', genObjectiveText(drawer.objective))
+    if (drawer.bindObjectiveId && !info?.bindObjectiveId)
+      await setDbAgendaProperty(uuid, 'bindObjectiveId', drawer.bindObjectiveId)
+    const [firstLine] = title.split('\n')
+    await updateDbBlockTitle(uuid, replaceDbTaskTitle(title, firstLine))
+  }
+  return blocks.length
 }
 
 /** get todo tag */

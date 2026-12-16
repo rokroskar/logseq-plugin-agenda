@@ -5,15 +5,23 @@ import { RRule as RRuleClass } from 'rrule'
 
 import type { KanBanItem } from '@/Agenda3/components/kanban/KanBan'
 import type { Filter, Settings } from '@/Agenda3/models/settings'
-import { DEFAULT_ESTIMATED_TIME, getRecentDaysRange } from '@/constants/agenda'
+import { AGENDA_DRAWER_REGEX, DATE_FORMATTER, DEFAULT_ESTIMATED_TIME, getRecentDaysRange } from '@/constants/agenda'
 import type { AgendaEntity, AgendaEntityDeadline, AgendaEntityPage } from '@/types/entity'
 import type { RRule } from '@/types/fullcalendar'
 import type { AgendaTaskWithStart, AgendaTaskWithStartOrDeadline } from '@/types/task'
 import { fillBlockReference } from '@/util/schedule'
 import { genDays } from '@/util/util'
 
-import { parseAgendaDrawer } from './block'
-import { transformPageToProject } from './project'
+import { parseAgendaDrawer, parseDurationString, parseObjectiveText } from './block'
+import {
+  type DbTaskInfo,
+  getDbAgendaBlocks,
+  isAllDayTimestamp,
+  isDbGraph,
+  statusHistoryToDoneHistory,
+  statusHistoryToTimeLogs,
+} from './dbGraph'
+import { getFavoritePageNames, transformPageToProject } from './project'
 
 export const FREQ_ENUM_MAP = {
   hourly: RRuleClass.HOURLY,
@@ -35,13 +43,62 @@ export type BlockFromQuery = BlockEntity & {
   deadline?: number
   page: AgendaEntityPage
   repeated?: boolean
+  /** only present for blocks from a DB graph */
+  db?: DbTaskInfo
 }
 export type BlockFromQueryWithFilters = BlockFromQuery & {
   filters?: Filter[]
 }
 export const getAgendaEntities = async (settings: Settings) => {
-  const favoritePages = (await logseq.App.getCurrentGraphFavorites()) || []
-  let blocks = (await logseq.DB.datascriptQuery(`
+  const favoritePages = await getFavoritePageNames()
+  let blocks = (await isDbGraph()) ? await getDbAgendaBlocks() : await getFileAgendaBlocks()
+  if (!blocks || blocks?.length === 0) return []
+
+  const filters = settings.filters?.filter((_filter) => settings.selectedFilters?.includes(_filter.id)) ?? []
+
+  if (settings.selectedFilters?.length) {
+    const filterBlocks = await retrieveFilteredBlocks(filters)
+    const filterBlockIds = filterBlocks.map((block) => block.uuid)
+    blocks = blocks
+      .filter((block) => filterBlockIds.includes(block.uuid))
+      .map((block) => {
+        return {
+          ...block,
+          filters: filterBlocks
+            .filter((filterBlock) => filterBlock.uuid === block.uuid)
+            .map((filterBlock) => filterBlock.filter),
+        }
+      })
+  }
+  const promiseList: Promise<AgendaEntity[]>[] = blocks.map(async (block) => {
+    const task = await transformBlockToAgendaEntity(block, settings, favoritePages)
+    const recurringPastTasks: AgendaEntity[] =
+      task.doneHistory?.map((pastTaskEnd) => {
+        const { estimatedTime = DEFAULT_ESTIMATED_TIME } = task
+        const spanTime = task.status === 'done' && task.actualTime ? task.actualTime : estimatedTime
+        return {
+          ...task,
+          id: task.id + '_' + pastTaskEnd.format('YYYYMMDDHHmm'),
+          start: pastTaskEnd.subtract(spanTime, 'minute'),
+          recurringPast: true,
+          rrule: undefined,
+          repeated: false,
+          status: 'done',
+          actualTime: task.estimatedTime,
+        }
+      }) ?? []
+    return [task].concat(recurringPastTasks)
+  })
+
+  const tasks = await Promise.all(promiseList)
+  return tasks.flat()
+}
+
+/**
+ * retrieve task blocks from a file graph
+ */
+const getFileAgendaBlocks = async (): Promise<BlockFromQueryWithFilters[]> => {
+  const blocks = (await logseq.DB.datascriptQuery(`
   [:find (pull
     ?block
     [:block/uuid
@@ -76,94 +133,107 @@ export const getAgendaEntities = async (settings: Settings) => {
     [(contains? #{"TODO" "DOING" "NOW" "LATER" "WAITING" "DONE"} ?marker)]]
   `)) as BlockFromQueryWithFilters[]
   if (!blocks || blocks?.length === 0) return []
-  blocks = blocks.flat()
 
-  const filters = settings.filters?.filter((_filter) => settings.selectedFilters?.includes(_filter.id)) ?? []
-
-  if (settings.selectedFilters?.length) {
-    const filterBlocks = await retrieveFilteredBlocks(filters)
-    const filterBlockIds = filterBlocks.map((block) => block.uuid)
-    blocks = blocks
-      .filter((block) => filterBlockIds.includes(block.uuid))
-      .map((block) => {
-        return {
-          ...block,
-          filters: filterBlocks
-            .filter((filterBlock) => filterBlock.uuid === block.uuid)
-            .map((filterBlock) => filterBlock.filter),
-        }
-      })
-  }
-  const promiseList: Promise<AgendaEntity[]>[] = blocks.map(async (block) => {
-    const _block = {
-      ...block,
-      uuid: typeof block.uuid === 'string' ? block.uuid : block.uuid?.['$uuid$'],
-      repeated: block['repeated?'],
-      page: {
-        ...block.page,
-        uuid: block.page?.['uuid'],
-        originalName: block.page?.['original-name'],
-        journalDay: block.page?.['journal-day'],
-        isJournal: block.page?.['journal?'],
-        properties: block.page?.['properties'],
-      },
-      refs: block.refs?.map((_page) => ({
-        ..._page,
-        uuid: _page?.['uuid'],
-        journalDay: _page?.['journal-day'],
-        originalName: _page?.['original-name'],
-        isJournal: _page?.['journal?'],
-        properties: _page?.['properties'],
-      })),
-    }
-
-    const task = await transformBlockToAgendaEntity(_block as unknown as BlockFromQuery, settings, favoritePages)
-    const recurringPastTasks: AgendaEntity[] =
-      task.doneHistory?.map((pastTaskEnd) => {
-        const { estimatedTime = DEFAULT_ESTIMATED_TIME } = task
-        const spanTime = task.status === 'done' && task.actualTime ? task.actualTime : estimatedTime
-        return {
-          ...task,
-          id: task.id + '_' + pastTaskEnd.format('YYYYMMDDHHmm'),
-          start: pastTaskEnd.subtract(spanTime, 'minute'),
-          recurringPast: true,
-          rrule: undefined,
-          repeated: false,
-          status: 'done',
-          actualTime: task.estimatedTime,
-        }
-      }) ?? []
-    return [task].concat(recurringPastTasks)
-  })
-
-  const tasks = await Promise.all(promiseList)
-  return tasks.flat()
+  return blocks.flat().map((block) => ({
+    ...block,
+    uuid: typeof block.uuid === 'string' ? block.uuid : block.uuid?.['$uuid$'],
+    repeated: block['repeated?'],
+    page: {
+      ...block.page,
+      uuid: block.page?.['uuid'],
+      originalName: block.page?.['original-name'],
+      journalDay: block.page?.['journal-day'],
+      isJournal: block.page?.['journal?'],
+      properties: block.page?.['properties'],
+    },
+    refs: block.refs?.map((_page) => ({
+      ..._page,
+      uuid: _page?.['uuid'],
+      journalDay: _page?.['journal-day'],
+      originalName: _page?.['original-name'],
+      isJournal: _page?.['journal?'],
+      properties: _page?.['properties'],
+    })),
+  })) as unknown as BlockFromQueryWithFilters[]
 }
+
+type ParsedTaskFields = Pick<
+  AgendaEntity,
+  | 'title'
+  | 'start'
+  | 'allDay'
+  | 'deadline'
+  | 'status'
+  | 'estimatedTime'
+  | 'end'
+  | 'objective'
+  | 'bindObjectiveId'
+  | 'timeLogs'
+  | 'doneHistory'
+  | 'rrule'
+>
 
 /**
  * transform logseq block to agenda task
  */
 export const transformBlockToAgendaEntity = async (
-  block: BlockFromQuery,
+  block: BlockFromQueryWithFilters,
   settings: Settings,
   favoritePages?: string[],
 ): Promise<AgendaEntity> => {
-  const _favoritePages = (favoritePages ?? (await logseq.App.getCurrentGraphFavorites())) || []
+  const _favoritePages = favoritePages ?? (await getFavoritePageNames())
   const { general = {} } = settings
-  const {
-    uuid,
-    marker,
-    content,
-    scheduled: scheduledNumber,
-    deadline: deadlineNumber,
-    properties,
-    page,
-    filters,
-    format,
-  } = block
+  const { uuid, page, filters, format } = block
+
+  const fields = block.db ? parseDbTaskFields(block, block.db) : parseFileTaskFields(block)
+  const { title } = fields
+  const showTitle = await formatTaskTitle(title, format)
+
+  let { start } = fields
+  if (!start && page.isJournal && general?.useJournalDayAsSchedule) {
+    start = dayjs(String(page.journalDay), 'YYYYMMDD')
+  }
+
+  // actual time
+  const timeLogs = fields.timeLogs ?? []
+  const actualTime = timeLogs.length > 0 ? timeLogs.reduce((acc, timeLog) => acc + timeLog.amount, 0) : undefined
+
+  // filters
+  let _filters: Filter[] = filters ?? []
+  if (settings.selectedFilters?.length && !filters?.length) {
+    const settingsFilters = settings.filters?.filter((_filter) => settings.selectedFilters?.includes(_filter.id)) ?? []
+    const filterBlocks = await retrieveFilteredBlocks(settingsFilters)
+    const belongFilters = filterBlocks
+      .filter((filterBlock) => filterBlock.uuid === block.uuid)
+      .map((filterBlock) => filterBlock.filter)
+    _filters = belongFilters
+  }
+
+  return {
+    ...fields,
+    id: uuid,
+    showTitle,
+    start,
+    actualTime,
+    project: transformPageToProject(page, _favoritePages),
+    filters: _filters,
+    timeLogs,
+    // TODO: read from logseq
+    // label: page,
+    // repeat: ''
+    subtasks: [],
+    notes: [],
+    rawBlock: block,
+  }
+}
+
+/**
+ * parse task fields from a file graph block (markdown / org text)
+ */
+const parseFileTaskFields = (block: BlockFromQuery): ParsedTaskFields => {
+  const { marker, content, scheduled: scheduledNumber, deadline: deadlineNumber } = block
 
   const title = content.split('\n')[0]?.replace(marker, '')?.trim()
-  const showTitle = await formatTaskTitle(title, format)
 
   let allDay = true
   // parse SCHEDULED
@@ -176,8 +246,6 @@ export const transformBlockToAgendaEntity = async (
     const time = / (\d{2}:\d{2})[ >]/.exec(dateString!)?.[1] || null
     if (time) allDay = false
     start = time ? dayjs(`${scheduledNumber} ${time}`, 'YYYYMMDD HH:mm') : dayjs('' + scheduledNumber, 'YYYYMMDD')
-  } else if (page.isJournal && general?.useJournalDayAsSchedule) {
-    start = dayjs(String(page.journalDay), 'YYYYMMDD')
   }
 
   // parse DEADLINE
@@ -198,15 +266,6 @@ export const transformBlockToAgendaEntity = async (
   const status = marker === 'DONE' ? 'done' : 'todo'
 
   const agendaDrawer = parseAgendaDrawer(block.content)
-  // estimatedTime
-  const estimatedTime = agendaDrawer && agendaDrawer.estimated ? agendaDrawer.estimated : undefined
-  const _defaultEstimatedTime = DEFAULT_ESTIMATED_TIME
-  // end
-  const end = agendaDrawer?.end
-  // objective
-  const objective = agendaDrawer?.objective
-  // bindObjectiveId
-  const bindObjectiveId = agendaDrawer?.bindObjectiveId
 
   /**
    * parse logbook
@@ -225,11 +284,6 @@ export const transformBlockToAgendaEntity = async (
       return { start, end, amount: end.diff(start, 'minute') }
     })
     .filter(Boolean)
-  // 已完成任务，如果没有设置 timeLogs 则默认使用 estimatedTime
-  // if (start && status === 'done' && timeLogs?.length <= 0) {
-  //   const finalEstimatedTime = estimatedTime ?? _defaultEstimatedTime
-  //   timeLogs = [{ start, end: start.add(finalEstimatedTime, 'minute'), amount: finalEstimatedTime }]
-  // }
 
   /**
    * parse done history
@@ -244,9 +298,6 @@ export const transformBlockToAgendaEntity = async (
       return dayjs(datetimeString, 'YYYY-MM-DDHH:mm')
     })
 
-  // actual time
-  const actualTime = timeLogs?.length > 0 ? timeLogs.reduce((acc, timeLog) => acc + timeLog.amount, 0) : undefined
-
   // recurring info from scheduled
   let rrule: RRule | undefined
   if (block.repeated && scheduledNumber) {
@@ -259,41 +310,70 @@ export const transformBlockToAgendaEntity = async (
     if (_rrule) rrule = _rrule
   }
 
-  // filters
-  let _filters: Filter[] = filters ?? []
-  if (settings.selectedFilters?.length && !filters?.length) {
-    const settingsFilters = settings.filters?.filter((_filter) => settings.selectedFilters?.includes(_filter.id)) ?? []
-    const filterBlocks = await retrieveFilteredBlocks(settingsFilters)
-    const belongFilters = filterBlocks
-      .filter((filterBlock) => filterBlock.uuid === block.uuid)
-      .map((filterBlock) => filterBlock.filter)
-    _filters = belongFilters
+  return {
+    title,
+    start,
+    allDay,
+    deadline,
+    status,
+    estimatedTime: agendaDrawer && agendaDrawer.estimated ? agendaDrawer.estimated : undefined,
+    end: agendaDrawer?.end,
+    objective: agendaDrawer?.objective,
+    bindObjectiveId: agendaDrawer?.bindObjectiveId,
+    timeLogs,
+    doneHistory,
+    rrule,
+  }
+}
+
+const DB_RECUR_UNIT_TO_FREQ = {
+  hour: 'hourly',
+  day: 'daily',
+  week: 'weekly',
+  month: 'monthly',
+  year: 'yearly',
+} as const
+/**
+ * parse task fields from a DB graph block (typed properties)
+ */
+export const parseDbTaskFields = (block: BlockFromQuery, info: DbTaskInfo): ParsedTaskFields => {
+  // graphs migrated from files keep the `:AGENDA:` drawer as text in the title, properties take precedence
+  const legacyDrawer = parseAgendaDrawer(block.content)
+  const start = info.scheduled ? dayjs(info.scheduled) : undefined
+  const allDay = start ? isAllDayTimestamp(start) : true
+
+  let deadline: AgendaEntityDeadline | undefined
+  if (info.deadline) {
+    const value = dayjs(info.deadline)
+    deadline = { value, allDay: isAllDayTimestamp(value) }
+  }
+
+  // repeating tasks are recorded in the status history each time they are done
+  const freq = info.repeat ? DB_RECUR_UNIT_TO_FREQ[info.repeat.unit] : undefined
+  let rrule: RRule | undefined
+  if (start && info.repeat && freq) {
+    rrule = {
+      freq,
+      interval: info.repeat.frequency,
+      dtstart: allDay ? start.format(DATE_FORMATTER) : start.format(),
+    }
   }
 
   return {
-    id: uuid,
-    status,
-    title,
-    showTitle,
+    title: block.content.replace(AGENDA_DRAWER_REGEX, '').split('\n')[0].trim(),
     start,
-    end,
     allDay,
     deadline,
-    estimatedTime,
-    actualTime,
-    project: transformPageToProject(page, _favoritePages),
-    filters: _filters,
-    timeLogs,
-    // TODO: read from logseq
-    // label: page,
-    // repeat: ''
-    subtasks: [],
-    notes: [],
+    status: info.status === 'done' ? 'done' : 'todo',
+    estimatedTime: info.estimated
+      ? parseDurationString(info.estimated) || undefined
+      : legacyDrawer?.estimated || undefined,
+    end: info.end ? dayjs(info.end, DATE_FORMATTER) : legacyDrawer?.end,
+    objective: info.objective ? parseObjectiveText(info.objective) : legacyDrawer?.objective,
+    bindObjectiveId: info.bindObjectiveId ?? legacyDrawer?.bindObjectiveId,
+    timeLogs: statusHistoryToTimeLogs(info.statusHistory),
+    doneHistory: info.repeat ? statusHistoryToDoneHistory(info.statusHistory) : [],
     rrule,
-    doneHistory,
-    objective,
-    bindObjectiveId,
-    rawBlock: block,
   }
 }
 

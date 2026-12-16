@@ -3,7 +3,9 @@ import type { AgendaEntity } from '@/types/entity'
 export const navToLogseqBlock = (task: AgendaEntity, currentGraph?: { name: string }) => {
   const uuid = task.recurringPast ? task.id.split('_')[0] : task.id
   if (import.meta.env.VITE_MODE === 'plugin') {
-    logseq.Editor.scrollToBlockInPage(task.project.originalName, uuid)
+    // DB graphs can have several pages with the same title, so navigate by uuid
+    const page = task.rawBlock?.db ? task.project.id : task.project.originalName
+    logseq.Editor.scrollToBlockInPage(page, uuid)
     logseq.hideMainUI()
   } else {
     if (!currentGraph) return
