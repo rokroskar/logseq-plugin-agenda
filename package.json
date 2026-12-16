@@ -5,7 +5,8 @@
   "private": true,
   "logseq": {
     "id": "logseq-plugin-agenda",
-    "icon": "logo.png"
+    "icon": "logo.png",
+    "supportsDB": true
   },
   "scripts": {
     "dev": "vite --mode web",

@@ -87,6 +87,8 @@ const TaskModal = ({
   // can't edit recurring task
   const editDisabled =
     info.type === 'edit' && (info.initialTaskData.rrule || info.initialTaskData.recurringPast) ? true : false
+  // DB graphs derive time logs from the status history, they can't be edited here
+  const timeLogReadOnly = info.type === 'edit' && Boolean(info.initialTaskData.rawBlock?.db)
 
   const showStartTimeFormatter = allDay ? SHOW_DATE_FORMATTER : SHOW_DATETIME_FORMATTER
   const showDeadlineTimeFormatter = deadline?.allDay ? SHOW_DATE_FORMATTER : SHOW_DATETIME_FORMATTER
@@ -395,22 +397,30 @@ const TaskModal = ({
             <div>
               <div className="flex h-[32px] cursor-pointer items-center gap-2 px-3 py-1">
                 {formData.actualTime}
-                <div className="text-xs text-gray-400 hover:text-gray-800" onClick={addDefaultTimeLog}>
-                  ({t('Add a log')})
-                </div>
+                {timeLogReadOnly ? null : (
+                  <div className="text-xs text-gray-400 hover:text-gray-800" onClick={addDefaultTimeLog}>
+                    ({t('Add a log')})
+                  </div>
+                )}
               </div>
-              {editHookResult.formData.timeLogs?.map((timeLog, index) => (
-                <div key={index} className="group flex w-[220px] items-center justify-between">
-                  <TimeLogComponent
-                    value={{ start: timeLog.start, end: timeLog.end, amount: timeLog.amount }}
-                    onChange={(newTimeLog) => updateTimeLog(index, newTimeLog)}
-                  />
-                  <RiDeleteBin4Line
-                    className="hidden cursor-pointer text-red-300 hover:text-red-500 group-hover:block"
-                    onClick={() => deleteTimeLog(index)}
-                  />
-                </div>
-              ))}
+              {editHookResult.formData.timeLogs?.map((timeLog, index) =>
+                timeLogReadOnly ? (
+                  <div key={index} className="px-3 text-xs text-gray-400">
+                    {timeLog.start.format('MM-DD HH:mm')} - {timeLog.end.format('HH:mm')}
+                  </div>
+                ) : (
+                  <div key={index} className="group flex w-[220px] items-center justify-between">
+                    <TimeLogComponent
+                      value={{ start: timeLog.start, end: timeLog.end, amount: timeLog.amount }}
+                      onChange={(newTimeLog) => updateTimeLog(index, newTimeLog)}
+                    />
+                    <RiDeleteBin4Line
+                      className="hidden cursor-pointer text-red-300 hover:text-red-500 group-hover:block"
+                      onClick={() => deleteTimeLog(index)}
+                    />
+                  </div>
+                ),
+              )}
             </div>
           </div>
         ) : null}
